@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, readdir, rm, stat, unlink, open } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, rm, stat, unlink, open, rename } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type { BookConfig } from "../models/book.js";
@@ -8,6 +8,50 @@ import { bootstrapStructuredStateFromMarkdown, resolveDurableStoryProgress } fro
 const BOOK_LOCK_HEARTBEAT_MS = 30_000;
 const BOOK_LOCK_LEASE_MS = 3 * 60_000;
 const BOOK_LOCK_RELEASE_RETRIES = 4;
+
+// Chapter-number reservation file + lease. A write job reserves its target
+// chapter under the commit lock before the long phase; the reservation is what
+// prevents two concurrent writers from allocating the same chapter number. It
+// is released on success/abort and pruned lazily when the owner pid dies or
+// the lease expires (crash safety).
+const CHAPTER_RESERVATIONS_FILE = ".chapter-reservations.json";
+const CHAPTER_RESERVATION_LEASE_MS = 30 * 60_000;
+
+interface ChapterReservation {
+  readonly chapter: number;
+  readonly pid: number;
+  readonly startedAt: number;
+}
+
+interface ChapterReservationsFile {
+  readonly version: 1;
+  readonly reservations: ReadonlyArray<ChapterReservation>;
+}
+
+// Defaults for waiting lock acquires (Phase 1: infra only; consumers opt in by
+// passing a timeoutMs > 0). Book-scope waits can legitimately span a whole
+// write job (~10 min), so the default is generous; commit-scope holds are
+// sub-second by design.
+export const BOOK_LOCK_WAIT_TIMEOUT_MS = 30 * 60_000;
+export const BOOK_LOCK_POLL_MS = 2_000;
+// Commit-scope critical sections are sub-second by design (deterministic tail
+// only), so a 60s wait is generous headroom and fails fast if something stalls.
+export const BOOK_LOCK_COMMIT_WAIT_TIMEOUT_MS = 60_000;
+
+// A lock scope selects which lock file is acquired for a book. Distinct
+// scopes are independent locks: two tasks holding different scopes can run
+// concurrently, while same-scope holders serialize.
+export type BookLockScope =
+  | { readonly kind: "book" }
+  | { readonly kind: "commit" }
+  | { readonly kind: "chapter"; readonly chapter: number };
+
+export interface AcquireBookLockOptions {
+  readonly scope?: BookLockScope;
+  // >0: poll for the lock up to this many ms instead of failing immediately.
+  readonly timeoutMs?: number;
+  readonly pollMs?: number;
+}
 
 interface BookLockMetadata {
   readonly version: 1;
@@ -133,9 +177,39 @@ export class StateManager {
     }
   }
 
-  async acquireBookLock(bookId: string): Promise<() => Promise<void>> {
+  async acquireBookLock(bookId: string, options: AcquireBookLockOptions = {}): Promise<() => Promise<void>> {
+    const scope = options.scope ?? { kind: "book" as const };
+    const timeoutMs = options.timeoutMs ?? 0;
+    if (timeoutMs > 0) {
+      const deadline = Date.now() + timeoutMs;
+      const pollMs = options.pollMs ?? BOOK_LOCK_POLL_MS;
+      for (;;) {
+        try {
+          return await this.acquireBookLockOnce(bookId, scope);
+        } catch (error) {
+          if (!(error instanceof BookWriteLockError)) throw error;
+          if (Date.now() >= deadline) throw error;
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, pollMs));
+        }
+      }
+    }
+    return this.acquireBookLockOnce(bookId, scope);
+  }
+
+  private lockFileNameForScope(scope: BookLockScope): string {
+    switch (scope.kind) {
+      case "book":
+        return ".write.lock";
+      case "commit":
+        return ".commit.lock";
+      case "chapter":
+        return `.chapter-${scope.chapter}.lock`;
+    }
+  }
+
+  private async acquireBookLockOnce(bookId: string, scope: BookLockScope): Promise<() => Promise<void>> {
     await mkdir(this.bookDir(bookId), { recursive: true });
-    const lockPath = join(this.bookDir(bookId), ".write.lock");
+    const lockPath = join(this.bookDir(bookId), this.lockFileNameForScope(scope));
     const lockKey = this.normalizeLockKey(lockPath);
     const existingOwner = processBookLocks.get(lockKey);
     if (existingOwner) {
@@ -452,6 +526,92 @@ export class StateManager {
     return durableChapter + 1;
   }
 
+  private chapterReservationsPath(bookId: string): string {
+    return join(this.bookDir(bookId), CHAPTER_RESERVATIONS_FILE);
+  }
+
+  private async loadChapterReservations(bookId: string): Promise<ChapterReservationsFile> {
+    try {
+      const raw = await readFile(this.chapterReservationsPath(bookId), "utf-8");
+      const parsed = JSON.parse(raw) as { version?: unknown; reservations?: unknown };
+      if (parsed.version !== 1 || !Array.isArray(parsed.reservations)) {
+        return { version: 1, reservations: [] };
+      }
+      const reservations: ChapterReservation[] = [];
+      for (const entry of parsed.reservations as Array<Record<string, unknown>>) {
+        if (
+          typeof entry.chapter !== "number" || !Number.isInteger(entry.chapter) || entry.chapter <= 0
+          || typeof entry.pid !== "number"
+          || typeof entry.startedAt !== "number"
+        ) {
+          continue;
+        }
+        reservations.push({ chapter: entry.chapter, pid: entry.pid, startedAt: entry.startedAt });
+      }
+      return { version: 1, reservations };
+    } catch {
+      return { version: 1, reservations: [] };
+    }
+  }
+
+  private async saveChapterReservations(bookId: string, file: ChapterReservationsFile): Promise<void> {
+    const path = this.chapterReservationsPath(bookId);
+    const tmpPath = join(this.bookDir(bookId), `${CHAPTER_RESERVATIONS_FILE}.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tmpPath, `${JSON.stringify(file, null, 2)}\n`, "utf-8");
+      await rename(tmpPath, path);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private isReservationStale(reservation: ChapterReservation, durableChapter: number): boolean {
+    if (reservation.chapter <= durableChapter) return true; // already committed
+    if (reservation.pid !== process.pid && !this.isProcessAlive(reservation.pid)) return true;
+    return Date.now() - reservation.startedAt > CHAPTER_RESERVATION_LEASE_MS;
+  }
+
+  /** Allocate the next free chapter number and record a reservation. The
+   * caller must hold the book's `commit` lock while calling this, so two
+   * writers cannot allocate the same number. */
+  async reserveNextChapterNumber(bookId: string): Promise<number> {
+    const durableChapter = await resolveDurableStoryProgress({
+      bookDir: this.bookDir(bookId),
+    });
+    const file = await this.loadChapterReservations(bookId);
+    const live = file.reservations.filter((reservation) => !this.isReservationStale(reservation, durableChapter));
+    const taken = new Set(live.map((reservation) => reservation.chapter));
+    let next = durableChapter + 1;
+    while (taken.has(next)) next += 1;
+    await this.saveChapterReservations(bookId, {
+      version: 1,
+      reservations: [...live, { chapter: next, pid: process.pid, startedAt: Date.now() }],
+    });
+    return next;
+  }
+
+  /** Remove this process's reservation for a chapter (success or abort). */
+  async releaseChapterReservation(bookId: string, chapterNumber: number): Promise<void> {
+    const file = await this.loadChapterReservations(bookId);
+    const reservations = file.reservations.filter(
+      (reservation) => !(reservation.chapter === chapterNumber && reservation.pid === process.pid),
+    );
+    await this.saveChapterReservations(bookId, { ...file, reservations });
+  }
+
+  /** Pruned list of currently-live reservations (for diagnostics/tests). */
+  async listActiveChapterReservations(bookId: string): Promise<ReadonlyArray<number>> {
+    const durableChapter = await resolveDurableStoryProgress({
+      bookDir: this.bookDir(bookId),
+    });
+    const file = await this.loadChapterReservations(bookId);
+    return file.reservations
+      .filter((reservation) => !this.isReservationStale(reservation, durableChapter))
+      .map((reservation) => reservation.chapter)
+      .sort((left, right) => left - right);
+  }
+
   async getPersistedChapterCount(bookId: string): Promise<number> {
     const chaptersDir = join(this.bookDir(bookId), "chapters");
     const chapterNumbers = new Set<number>();
@@ -547,11 +707,15 @@ export class StateManager {
     const safeIndex = index.length === 0 && !options.allowEmptyWithChapterFiles
       ? await this.rebuildChapterIndexFromFilesAt(bookDir).then((rebuilt) => rebuilt.length > 0 ? rebuilt : index)
       : index;
-    await writeFile(
-      join(chaptersDir, "index.json"),
-      JSON.stringify(safeIndex, null, 2),
-      "utf-8",
-    );
+    const indexPath = join(chaptersDir, "index.json");
+    const tmpPath = join(chaptersDir, `index.json.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tmpPath, JSON.stringify(safeIndex, null, 2), "utf-8");
+      await rename(tmpPath, indexPath);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw error;
+    }
   }
 
   async snapshotState(bookId: string, chapterNumber: number): Promise<void> {
